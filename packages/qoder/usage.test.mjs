@@ -68,7 +68,7 @@ test("a refused device token is rotated, saved, and the usage read with it", asy
     ],
     signIn: "kept",
   })
-  expect(p.seen).toEqual(["/sash/api/v2/me/usage", "/api/v1/deviceToken/refresh", "/sash/api/v2/me/usage"])
+  expect(p.seen).toEqual(["/sash/api/v2/me/usage", "/api/v1/me/plan", "/api/v1/deviceToken/refresh", "/sash/api/v2/me/usage"])
   expect(p.auth()).toMatchObject({ deviceToken: "dt-new", deviceRefresh: "drt-new", access: "jt-one", refresh: "rt-one" })
 })
 
@@ -637,4 +637,40 @@ test("add-on credits left are free, the plan's credits never", () => {
   expect(left.map((w) => [w.name, !!w.free])).toEqual([["Total credits", false], ["Credits", false], ["Add-on credits", true]])
   const spent = _internal.parseUsage(env({ total: 300, used: 300, remaining: 0, unit: "credits" })).windows
   expect(spent.some((w) => w.free)).toBe(false)
+})
+
+// 12-13: qoder.com's usage names an account on the Lite plan
+// personal_standard, so its card read Free on a paying account (its plan
+// page says plan_tier "lite"). The plan page's name goes on the card where
+// usage says Free, or says no plan at all; a plan page that can't be read
+// leaves usage's word, as before, and a name usage gives that isn't Free is
+// kept as it is.
+test("the plan page's name is on the card where usage says Free", async () => {
+  const FREE = { displayMode: "qoder", qoderUsage: { userType: "personal_standard", userQuota: { total: 1000, used: 0, unit: "credits" } } }
+  const serve = (plan, usageEnv) => (path) => {
+    if (path === "/api/v1/me/plan") return typeof plan === "function" ? plan() : json(plan)
+    if (path === "/sash/api/v2/me/usage") return json(usageEnv)
+    return new Response("", { status: 404 })
+  }
+  expect((await (await plugin(serve({ plan_tier: "lite", plan_tier_name: "Lite" }, FREE))).usage()).plan).toBe("Lite")
+  expect((await (await plugin(serve(() => new Response("", { status: 500 }), FREE))).usage()).plan).toBe("Free")
+  expect((await (await plugin(serve({}, FREE))).usage()).plan).toBe("Free")
+  const NAMED = { displayMode: "qoder", qoderUsage: { userType: "personal_professional", userQuota: { total: 2000, used: 0, unit: "credits" } } }
+  expect((await (await plugin(serve({ plan_tier: "pro", plan_tier_name: "Pro" }, NAMED))).usage()).plan).toBe("personal_professional")
+})
+
+// The plan page asked for a PAT account takes its job token, as usage does.
+test("a PAT account's plan page is read on its job token", async () => {
+  const seen = []
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(String(url))
+    seen.push([u.pathname, init.headers.Authorization])
+    if (u.pathname === "/api/v1/me/plan") return json({ plan_tier: "pro", plan_tier_name: "Pro" })
+    return json({ displayMode: "qoder", qoderUsage: { userType: "personal_standard", userQuota: { total: 1000, used: 0, unit: "credits" } } })
+  }
+  const auth = { ...account(), patAuth: true, pat: "pt-x", deviceToken: "", deviceRefresh: "" }
+  const hooks = await QoderAuthPlugin({ client: { auth: { set: async ({ body }) => Object.assign(auth, body) } } })
+  const out = await hooks.auth.usage(async () => auth)
+  expect(out.plan).toBe("Pro")
+  expect(seen.find(([p]) => p === "/api/v1/me/plan")[1]).toBe("Bearer jt-one")
 })

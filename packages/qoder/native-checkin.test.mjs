@@ -173,18 +173,36 @@ test("CN still claims when Qoder CN's helper fails", async () => {
 })
 
 // plugins#304: on a machine that never had Qoder there is no helper to read
-// the identity from, and without it Qoder hides the daily credits. That is
-// an answer for the day with what to do once, not "tries again later".
-test("no Qoder on this machine is ineligible, saying how to get its identity, and asks nothing", async () => {
+// the identity from. Since 0.2.101 the check-in asks without it — qoder.com
+// lists the daily credits and takes the claim with no identity at all
+// (measured 12-13, a Lite account's 100 claimed with no Cosy-MachineToken)
+// — instead of refusing before it has asked anything. Offered nothing, the
+// day's answer still says what to install, and a free account's the plan.
+test("no Qoder on this machine the daily credits are still asked for, without the identity", async () => {
   delete process.env.QODER_RUNTIME_INFO
   const nowhere = spyOn(fsPromises, "stat").mockImplementation(() => Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" })))
   try {
-    const p = await checkin(QoderAuthPlugin, () => json(LIST))
+    const p = await checkin(QoderAuthPlugin, (u) => (u.pathname.endsWith("/claim") ? json({ status: "CLAIMED" }) : json(LIST)))
+    expect(p.out).toEqual({ outcome: "claimed", credit: 100 })
+    expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", "/sash/api/v1/me/campaigns/c1/claim"])
+    expect(reads).toHaveLength(0)
+  } finally {
+    nowhere.mockRestore()
+  }
+})
+
+test("no Qoder on this machine offered nothing is ineligible for the day, saying how to get its identity", async () => {
+  delete process.env.QODER_RUNTIME_INFO
+  const nowhere = spyOn(fsPromises, "stat").mockImplementation(() => Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" })))
+  try {
+    const p = await checkin(QoderAuthPlugin, (u) =>
+      u.pathname === "/sash/api/v2/me/usage"
+        ? json({ displayMode: "qoder", qoderUsage: { userType: "personal_professional", userQuota: { total: 800, used: 0, unit: "credits" } } })
+        : json({ campaigns: [] }))
     expect(p.out.outcome).toBe("ineligible")
     expect(p.out.message).toContain("Install Qoder desktop")
     expect(p.out.message).toContain("QODER_RUNTIME_INFO")
-    // no campaigns page is asked; only the usage, for the plan (plugins#1926)
-    expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v2/me/usage"])
+    expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", "/api/v1/me/plan", "/sash/api/v2/me/usage"])
     expect(reads).toHaveLength(0)
   } finally {
     nowhere.mockRestore()
@@ -267,6 +285,7 @@ test("a PAT account's refused check-in is failed, not rotated", async () => {
 // read from the account's usage once nothing was claimable; a plan that
 // isn't free, or a usage that can't be read, keeps the device's reason.
 const USAGE = "/sash/api/v2/me/usage"
+const PLAN = "/api/v1/me/plan"
 const usage = (userType) => json({ displayMode: "qoder", qoderUsage: { userType, userQuota: { total: 0, used: 0, remaining: 0, unit: "credits" } } })
 const withPlan = (plan, list) => (u) => (u.pathname === USAGE ? (typeof plan === "string" ? usage(plan) : plan()) : list(u))
 const nothing = () => json({ campaigns: [] })
@@ -282,7 +301,7 @@ test("a free account offered nothing is ineligible for the day, saying free acco
     expect(p.out.message).toContain("since 2026-11-19")
     expect(p.out.message).toContain(page)
     expect(p.out.message).not.toContain("decides per device")
-    expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", USAGE])
+    expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", "/api/v1/me/plan", USAGE])
   }
 })
 
@@ -353,6 +372,34 @@ test("a campaign listed without it offered keeps 'not offered yet' on a plan tha
     expect(p.out).toMatchObject({ outcome: "failed", message: "campaigns: today's credits aren't offered yet" })
     expect(p.out.until).toBeDefined()
   }
+})
+
+// 12-13: qoder.com's usage names an account on the Lite plan
+// personal_standard, so the check-in read it as free and settled the day
+// for a paying account — its card said Free too. The plan page says the
+// tier (plan_tier "lite"), so the account is neither: the reason the
+// device was given is kept, and the card is named for the plan.
+test("a paid plan the plan page names is not free, though usage says personal_standard", async () => {
+  const serve = (u) => {
+    if (u.pathname === PLAN) return json({ plan_tier: "lite", plan_tier_name: "Lite", next_refresh_at: 1 })
+    if (u.pathname === USAGE) return usage("personal_standard")
+    return json(openNotOffered("DISABLED"))
+  }
+  const p = await checkin(QoderAuthPlugin, serve)
+  expect(p.out).toMatchObject({ outcome: "failed", message: "campaigns: today's credits aren't offered yet" })
+  expect(p.out.message).not.toContain("free plan")
+  // the plan page ends the question: usage isn't asked at all
+  expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", PLAN])
+})
+
+// The plan page asked beside usage: a free account's answer is the free
+// plan's, as it was on usage's word alone.
+test("a plan page that names no tier leaves the plan to usage", async () => {
+  const serve = (u) => (u.pathname === USAGE ? usage("personal_standard") : json({}))
+  const p = await checkin(QoderAuthPlugin, serve)
+  expect(p.out.outcome).toBe("ineligible")
+  expect(p.out.message).toContain("free plan")
+  expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", PLAN, USAGE])
 })
 
 // Before 10:00 (Beijing) today's campaign is listed still to start: that is

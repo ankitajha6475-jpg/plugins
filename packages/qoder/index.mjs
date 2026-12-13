@@ -3198,6 +3198,15 @@ async function fetchUsage(site, deviceToken) {
 const CAMPAIGNS = "/sash/api/v1/me/campaigns"
 const CAMPAIGN_MACHINE_TTL = 60 * 60 * 1000 // Qoder's desktop client renews its native identity hourly
 
+// PLAN is the account's own plan page: {plan_tier, plan_tier_name} as
+// Qoder names the tier ("lite", "Lite"), asked on the token usage is read
+// on. The usage envelope names the plan by userType alone, which qoder.com
+// leaves at personal_standard for an account that has subscribed (a Lite
+// plan whose card read Free, 12-13), so this is what the card and the
+// daily-credit check read when it answers; it answers on Qoder CN too
+// (a CN Pro account's plan_tier is "pro").
+const PLAN = "/api/v1/me/plan"
+
 // campaignRuntime uses Qoder's own native device identity helper, installed
 // by its desktop client or cached by its CLI. A made-up token (including the
 // chat envelope's machine id and type 5) doesn't reveal international claims.
@@ -3223,18 +3232,26 @@ const CAMPAIGN_MACHINE_TTL = 60 * 60 * 1000 // Qoder's desktop client renews its
 // ones for 3 (the desktop's `regionCode === "global" ? 3 : 0`, the CLI's
 // UMID environment ONLINE = 0, US_ONLINE = 3).
 //
-// required: international Qoder lists the daily credits only on a request
-// carrying the identity. Qoder CN's desktop sends it when it can read it
-// and goes on without it when it can't, and a Qoder CN account was offered
-// and claimed the credits without one (0.2.21), so there it is sent when
-// Qoder CN is installed and left out when it isn't.
+// The identity is read where this machine has the helper and left out
+// where it hasn't, on every site: Qoder CN's desktop sends it when it can
+// read it and goes on without it when it can't, a Qoder CN account was
+// offered and claimed the credits without one (0.2.21), and a qoder.com
+// account's list and claim were both answered without one too (0.2.101: a
+// Lite account claimed its daily 100 with no Cosy-MachineToken), where a
+// missing helper used to stop the check-in for international Qoder before
+// it asked anything.
+//
+// strict: on international Qoder a helper that is there and won't say still
+// stops the check-in — it is installed and broken, which installing again
+// mends — while a machine with none at all asks without the identity. Qoder
+// CN's desktop goes on without it either way, so nothing there is strict.
 const RUNTIMES = {
-  qoder: { name: "Qoder", environment: "3", override: "QODER_RUNTIME_INFO", app: "Qoder", linux: "Qoder", cli: "QODER_", dir: ".qoder", required: true },
-  "qoder-cn": { name: "Qoder CN", environment: "0", override: "QODERCN_RUNTIME_INFO", app: "Qoder CN", linux: "Qoder-CN", cli: "QODERCN_", dir: ".qoder-cn", required: false },
+  qoder: { name: "Qoder", environment: "3", override: "QODER_RUNTIME_INFO", app: "Qoder", linux: "Qoder", cli: "QODER_", dir: ".qoder", strict: true },
+  "qoder-cn": { name: "Qoder CN", environment: "0", override: "QODERCN_RUNTIME_INFO", app: "Qoder CN", linux: "Qoder-CN", cli: "QODERCN_", dir: ".qoder-cn" },
   // Teams households run Qoder CN's own desktop and CLI, so the identity is
   // read from the same installs and the same cache (the check-in is Qoder
   // CN's too)
-  "qoder-team": { name: "Qoder CN", environment: "0", override: "QODERCN_RUNTIME_INFO", app: "Qoder CN", linux: "Qoder-CN", cli: "QODERCN_", dir: ".qoder-cn", required: false },
+  "qoder-team": { name: "Qoder CN", environment: "0", override: "QODERCN_RUNTIME_INFO", app: "Qoder CN", linux: "Qoder-CN", cli: "QODERCN_", dir: ".qoder-cn" },
 }
 
 async function campaignRuntime({ home = homedir(), platform = process.platform, arch = process.arch, env = process.env, opt = "/opt", runtime = RUNTIMES.qoder } = {}) {
@@ -3945,13 +3962,18 @@ const makePlugin = (site) => async (input) => {
     return known.headers
   }
   // campaignIdentity: the headers a campaigns request carries, and why
-  // there are none where the site goes on without them (Qoder CN).
+  // there are none. A machine without Qoder's helper at all (magpie in a
+  // container, a NAS) asks without the identity rather than refusing the
+  // check-in before it has asked anything: `unread` keeps what was missing,
+  // for the answer when nothing is offered. A helper that is there and
+  // won't say is still an error where the site is strict about it (Qoder):
+  // it is installed and broken, which installing again mends.
   const campaignIdentity = async (uid) => {
-    if (runtime.required) return { machine: await machineForCampaign(uid) }
     try {
       return { machine: await machineForCampaign(uid) }
     } catch (e) {
-      return { machine: {}, unread: e }
+      if (e instanceof RuntimeMissing || !runtime.strict) return { machine: {}, unread: e }
+      throw e
     }
   }
   // serializes checking, rotating and saving tokens: a refresh token is
@@ -4321,9 +4343,12 @@ const makePlugin = (site) => async (input) => {
       // no second token here to rotate and retry with.
       if (cred.patAuth && !cred.deviceToken) {
         const env = await fetchUsage(siteOf(site, cred), cred.access)
-        return { ...(await spareFree(cred, parseUsage(env))), signIn, ...who }
+        return { ...(await spareFree(cred, planName(parseUsage(env), await planOf(cred)))), signIn, ...who }
       }
-      return { ...(await spareFree(cred, parseUsage(await usageEnv(getAuth, cred)))), signIn, ...who }
+      // the plan page asked beside usage: it is one more small read, and it
+      // is what says "Lite" where usage's userType says Free
+      const [env, plan] = await Promise.all([usageEnv(getAuth, cred), planOf(cred)])
+      return { ...(await spareFree(cred, planName(parseUsage(env), plan))), signIn, ...who }
     } catch (e) {
       return { error: e?.message ?? String(e), signIn: e?.expired ? "expired" : signIn }
     }
@@ -4338,6 +4363,47 @@ const makePlugin = (site) => async (input) => {
       if (!(e instanceof UsageStatus) || (e.status !== 401 && e.status !== 403)) throw e
       return fetchUsage(siteOf(site, cred), await deviceToken(getAuth, cred.deviceToken))
     }
+  }
+
+  // planOf is the account's plan as Qoder's own plan page names it,
+  // {tier, name} ("lite", "Lite"), asked on the token usage is read on.
+  // No token rotation here: a refused one leaves the plan to the usage
+  // envelope's userType, as before, and the next read asks again with the
+  // token usage rotated. null where the site has no such page (QwenWork
+  // reads its plan with its usage), the account is a Lingma domain's, or
+  // the answer holds no tier.
+  const planOf = async (cred) => {
+    if (site.usagePath || cred?.lingma) return null
+    const token = cred.patAuth && !cred.deviceToken ? cred.access : cred.deviceToken
+    if (!String(token ?? "").trim()) return null
+    try {
+      const res = await fetch(siteOf(site, cred).openapi + PLAN, {
+        headers: { Accept: "application/json", Authorization: `Bearer ${token}`, "Cosy-ClientType": "10", "User-Agent": "Qoder" },
+        signal: AbortSignal.timeout(20_000),
+      })
+      if (res.status !== 200) return null
+      const p = await res.json()
+      const tier = typeof p?.plan_tier === "string" ? p.plan_tier : ""
+      const name = typeof p?.plan_tier_name === "string" ? p.plan_tier_name : ""
+      return tier || name ? { tier, name } : null
+    } catch {
+      return null
+    }
+  }
+
+  // paidTier: the plan page names a paid individual plan — Lite, Pro, Pro+
+  // and Ultra, and a trial of one — as Qoder's pricing does. Only those
+  // tiers are taken as paid: any other answer, or none, leaves the plan to
+  // usage's userType, which is what the check-in read before.
+  const paidTier = (plan) => /^(lite|pro|ultra)/i.test(String(plan?.tier || plan?.name || ""))
+
+  // planName puts the plan page's own name on the card where usage says
+  // Free, or says no plan at all: qoder.com's usage names a subscribed
+  // account personal_standard, so a Lite plan's card read Free (12-13).
+  // Any other name usage gives is kept as it is.
+  const planName = (out, plan) => {
+    if (plan?.name && (!out.plan || out.plan === "Free")) out.plan = plan.name
+    return out
   }
 
   // creditsSpent is the credits the account has used of what it has
@@ -4357,14 +4423,21 @@ const makePlugin = (site) => async (input) => {
     }
   }
 
-  // onFreePlan: the account's usage says it is on the free plan, read as
-  // creditsSpent reads it. Asked only once a check-in has found no daily
-  // credits to claim, to say why; false when the site has no such rule or
-  // the usage can't be read, which leaves the reason as it was.
+  // onFreePlan: the account is on the free plan. The plan page is asked
+  // first: it names the tier, and a paid one (Lite, Pro, Pro+, Ultra) ends
+  // the question even where usage's userType still says personal_standard,
+  // which qoder.com leaves on a subscribed account (a Lite plan read as
+  // Free, 12-13) — reading only that, a paying account was told it was on
+  // the free plan and settled for the day. Any other answer is usage's
+  // word, read as creditsSpent reads it. Asked only once a check-in has
+  // found no daily credits to claim, to say why; false when the site has
+  // no such rule or neither can be read, which leaves the reason as it
+  // was.
   const onFreePlan = async (getAuth, cred) => {
     if (!site.freeCredits || site.usagePath) return false
     try {
       if (cred.lingma) return false
+      if (paidTier(await planOf(cred))) return false
       if (cred.patAuth && !cred.deviceToken) return freePlan(await fetchUsage(siteOf(site, cred), cred.access))
       return freePlan(await usageEnv(getAuth, cred))
     } catch {
